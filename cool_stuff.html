@@ -1,0 +1,223 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>AI Air Canvas - Draw, Move, Erase</title>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+    <style>
+        body {
+            margin: 0;
+            background: #111;
+            overflow: hidden;
+            font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
+        }
+        #webcam {
+            position: absolute;
+            width: 100vw;
+            height: 100vh;
+            object-fit: cover;
+            transform: scaleX(-1); /* Mirror camera feed */
+            z-index: 1;
+            opacity: 0.3; /* Keep background dark so drawing pops */
+        }
+        #paint-canvas {
+            position: absolute;
+            top: 0;
+            left: 0;
+            width: 100vw;
+            height: 100vh;
+            z-index: 2;
+        }
+        #hud {
+            position: absolute;
+            top: 20px;
+            left: 50%;
+            transform: translateX(-50%);
+            z-index: 3;
+            background: rgba(0, 0, 0, 0.7);
+            color: #fff;
+            padding: 10px 20px;
+            border-radius: 30px;
+            border: 1px solid #00ffcc;
+            font-weight: bold;
+            letter-spacing: 1px;
+            pointer-events: none;
+            box-shadow: 0 0 15px rgba(0, 255, 204, 0.3);
+        }
+    </style>
+</head>
+<body>
+
+    <div id="hud">GESTURE MODE: DETECTING...</div>
+    <video id="webcam" autoplay playsinline></video>
+    <canvas id="paint-canvas"></canvas>
+
+    <script>
+        const videoElement = document.getElementById('webcam');
+        const canvasElement = document.getElementById('paint-canvas');
+        const ctx = canvasElement.getContext('2d');
+        const hud = document.getElementById('hud');
+
+        // Set up canvas sizing
+        function resizeCanvas() {
+            canvasElement.width = window.innerWidth;
+            canvasElement.height = window.innerHeight;
+        }
+        window.addEventListener('resize', resizeCanvas);
+        resizeCanvas();
+
+        // State variables
+        let drawingPoints = []; // Stores all painted strokes [{x, y, isNewStroke}]
+        let isDrawing = false;
+        let isPanning = false;
+        
+        // Tracking offsets for moving/panning the drawing
+        let lastPinchX = 0;
+        let lastPinchY = 0;
+        let totalOffsetX = 0;
+        let totalOffsetY = 0;
+
+        // Mathematical distance helper
+        function getDistance(p1, p2) {
+            return Math.hypot(p1.x - p2.x, p1.y - p2.y);
+        }
+
+        function onResults(results) {
+            // Clear entire frame loop
+            ctx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                const landmarks = results.multiHandLandmarks[0]; // Focus on primary hand
+
+                // Extract structural nodes mapped to screen metrics
+                // Note: (1 - x) handles camera element mirroring logic naturally
+                const thumbTip = { x: (1 - landmarks[4].x) * canvasElement.width, y: landmarks[4].y * canvasElement.height };
+                const indexTip = { x: (1 - landmarks[8].x) * canvasElement.width, y: landmarks[8].y * canvasElement.height };
+                const indexKnuckle = { x: (1 - landmarks[5].x) * canvasElement.width, y: landmarks[5].y * canvasElement.height };
+                const middleTip = { x: (1 - landmarks[12].x) * canvasElement.width, y: landmarks[12].y * canvasElement.height };
+                const ringTip = { x: (1 - landmarks[16].x) * canvasElement.width, y: landmarks[16].y * canvasElement.height };
+                const pinkyTip = { x: (1 - landmarks[20].x) * canvasElement.width, y: landmarks[20].y * canvasElement.height };
+                const wrist = { x: (1 - landmarks[0].x) * canvasElement.width, y: landmarks[0].y * canvasElement.height };
+
+                // Distance thresholds for tracking state changes
+                const pinchDistance = getDistance(thumbTip, indexTip);
+                const handSpan = getDistance(wrist, indexKnuckle); // Base metric to normalize hand size relative to camera depth
+
+                // 1. ERASE MODE: Check if palm is completely open
+                const isThumbOpen = getDistance(thumbTip, indexKnuckle) > handSpan * 0.6;
+                const isIndexOpen = indexTip.y < landmarks[5].y * canvasElement.height;
+                const isMiddleOpen = middleTip.y < landmarks[9].y * canvasElement.height;
+                const isRingOpen = ringTip.y < landmarks[13].y * canvasElement.height;
+                const isPinkyOpen = pinkyTip.y < landmarks[17].y * canvasElement.height;
+
+                if (isThumbOpen && isIndexOpen && isMiddleOpen && isRingOpen && isPinkyOpen) {
+                    hud.innerText = "GESTURE: OPEN PALM [ERASING]";
+                    hud.style.color = "#ff4444";
+                    hud.style.borderColor = "#ff4444";
+                    drawingPoints = []; // Wipe arrays
+                    isDrawing = false;
+                    isPanning = false;
+                }
+                // 2. MOVE / PAN MODE: Pinch gesture (Thumb & Index close together, others closed)
+                else if (pinchDistance < handSpan * 0.25 && !isMiddleOpen) {
+                    hud.innerText = "GESTURE: PINCH [MOVING CANVAS]";
+                    hud.style.color = "#ffcc00";
+                    hud.style.borderColor = "#ffcc00";
+                    
+                    const currentPinchX = (thumbTip.x + indexTip.x) / 2;
+                    const currentPinchY = (thumbTip.y + indexTip.y) / 2;
+
+                    if (!isPanning) {
+                        isPanning = true;
+                        isDrawing = false;
+                    } else {
+                        // Apply movement delta to overall coordinate storage offsets
+                        totalOffsetX += (currentPinchX - lastPinchX);
+                        totalOffsetY += (currentPinchY - lastPinchY);
+                    }
+                    lastPinchX = currentPinchX;
+                    lastPinchY = currentPinchY;
+                }
+                // 3. DRAW MODE: Only Index Finger is pointed up
+                else if (isIndexOpen && !isMiddleOpen && !isRingOpen && !isPinkyOpen) {
+                    hud.innerText = "GESTURE: INDEX UP [DRAWING]";
+                    hud.style.color = "#00ffcc";
+                    hud.style.borderColor = "#00ffcc";
+                    isPanning = false;
+
+                    // Subtract existing global offsets so lines anchor fixed relative to your background canvas space
+                    const drawX = indexTip.x - totalOffsetX;
+                    const drawY = indexTip.y - totalOffsetY;
+
+                    drawingPoints.push({
+                        x: drawX,
+                        y: drawY,
+                        isNewStroke: !isDrawing // True if this marks a brand new continuous line path segment
+                    });
+                    isDrawing = true;
+                }
+                // Idle state
+                else {
+                    hud.innerText = "GESTURE: IDLE (SHOW HAND)";
+                    hud.style.color = "#fff";
+                    hud.style.borderColor = "#00ffcc";
+                    isDrawing = false;
+                    isPanning = false;
+                }
+
+                // UI feedback: Draw a small helper ring around your tracking Index fingertip 
+                ctx.beginPath();
+                ctx.arc(indexTip.x, indexTip.y, 10, 0, 2 * Math.PI);
+                ctx.fillStyle = hud.style.color;
+                ctx.fill();
+            }
+
+            // --- Redraw the Persistent Canvas Elements ---
+            ctx.save();
+            ctx.translate(totalOffsetX, totalOffsetY); // Shifts the canvas grid globally based on pinch dragging
+            
+            ctx.lineWidth = 5;
+            ctx.lineCap = 'round';
+            ctx.lineJoin = 'round';
+            ctx.strokeStyle = '#00ffcc';
+            ctx.shadowColor = '#00ffcc';
+            ctx.shadowBlur = 10;
+
+            for (let i = 0; i < drawingPoints.length; i++) {
+                const pt = drawingPoints[i];
+                if (pt.isNewStroke) {
+                    ctx.beginPath();
+                    ctx.moveTo(pt.x, pt.y);
+                } else {
+                    ctx.lineTo(pt.x, pt.y);
+                    ctx.stroke();
+                }
+            }
+            ctx.restore();
+        }
+
+        // --- Initialize MediaPipe Framework ---
+        const hands = new Hands({
+            locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+        });
+        hands.setOptions({
+            maxNumHands: 1, // Constrain loop parsing to single hand overhead processing speeds
+            modelComplexity: 1,
+            minDetectionConfidence: 0.7,
+            minTrackingConfidence: 0.7
+        });
+        hands.onResults(onResults);
+
+        const camera = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({ image: videoElement });
+            },
+            width: 1280,
+            height: 720
+        });
+        camera.start();
+    </script>
+</body>
+</html>
